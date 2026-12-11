@@ -45,7 +45,7 @@
               };
             };
             veths.veth0 = {
-              netem.delayMs = 40;
+              qdiscs.emulator.netem.delayMs = 40;
               a.node = "client";
               b.node = "server";
             };

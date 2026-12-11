@@ -72,7 +72,7 @@
               '';
             };
             veths.eth0 = {
-              netem.delayMs = 10;
+              qdiscs.emulator.netem.delayMs = 10;
               a.node = "client";
               b.node = "server";
             };

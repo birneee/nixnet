@@ -51,10 +51,10 @@
               arpPrefill = true;
               arp = false;
               mtu = 1500;
-              netem = {
+              qdiscs.emulator.netem = {
                 rateMbit = 1000;
                 delayMs = 50;
-                autoLimit = true;
+                extraLimitPackets = 1667; # 20 ms of queue at 1 Gbit/s
               };
               a.node = "client";
               b.node = "server";

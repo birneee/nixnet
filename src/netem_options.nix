@@ -1,7 +1,13 @@
 { pkgs }:
 let
   lib = pkgs.lib;
-  inherit (import ./common.nix { inherit pkgs; }) mkCascade mkRemovedOption;
+  inherit (import ./common.nix { inherit pkgs; })
+    formatMbit
+    mapAttrTag
+    mkNullableOption
+    mkRemovedOption
+    removedOptionAssertion
+    ;
 
   percentType = lib.types.numbers.between 0 100;
   mkPercentOption =
@@ -11,13 +17,13 @@ let
       inherit description;
     };
   # Unset optional parameters are omitted, leaving their defaults to tc.
-  mkOptionalPercentOption =
-    description:
-    lib.mkOption {
-      type = lib.types.nullOr percentType;
-      default = null;
-      inherit description;
-    };
+  mkOptionalPercentOption = mkNullableOption percentType;
+
+  removedOptions = {
+    lossPercent = "has been removed, use `loss.random.percent`";
+    limit = "has been renamed to `limitPackets`";
+    autoLimit = "has been replaced by `extraLimitPackets`, 0 for the same limit";
+  };
   formatPercent = v: "${builtins.toJSON v}%";
 
   # The kernel's u32 representation, tc's set_percent: rint(percent / 100 * UINT32_MAX), rounding half to even.
@@ -104,12 +110,7 @@ let
     };
   };
 
-  lossModelOf =
-    loss:
-    let
-      name = lib.head (lib.attrNames loss);
-    in
-    lossModels.${name} // { inherit name; values = loss.${name}; };
+  lossModelOf = mapAttrTag (name: values: lossModels.${name} // { inherit name values; });
 
   # tc's parameters are positional, so each optional parameter requires its predecessor.
   positionalAssertions =
@@ -126,17 +127,16 @@ let
       setValues = lib.filter (v: v != null) (map (name: model.values.${name}) model.params);
     in
     "loss ${model.name} ${lib.concatMapStringsSep " " formatPercent setValues}";
+in
+{
+  description = "Network emulator qdisc (delay, loss, rate), see tc-netem(8). Acts on whole GSO packets of up to 64 KB, a tbf parent splits them into their segments.";
 
-  netemCascade = mkCascade {
+  type = lib.types.submodule {
     options = {
-      delayMs = lib.mkOption {
-        type = lib.types.nullOr lib.types.int;
-        default = null;
-        description = "One-way delay in milliseconds.";
-      };
-      loss = lib.mkOption {
-        type = lib.types.nullOr (
-          lib.types.attrTag (
+      delayMs = mkNullableOption lib.types.int "One-way delay in milliseconds.";
+      loss =
+        mkNullableOption
+          (lib.types.attrTag (
             lib.mapAttrs (
               _: model:
               lib.mkOption {
@@ -144,55 +144,63 @@ let
                 inherit (model) description;
               }
             ) lossModels
-          )
-        );
-        default = null;
-        example = lib.literalExpression "{ gemodel = { p = 1; r = 10; }; }";
-        description = ''
-          Packet loss model, exactly one of `random`, `state` or `gemodel`, mirroring
-          `tc qdisc ... netem loss`. All parameters are percentages between 0 and 100.
-          See tc-netem(8).
-        '';
-      };
-      ecn = lib.mkOption {
-        type = lib.types.nullOr lib.types.bool;
-        default = null;
-        description = "Mark packets with Explicit Congestion Notification instead of dropping them (`ecn`). tc requires a loss model.";
-      };
-      lossPercent = mkRemovedOption;
-      rateMbit = lib.mkOption {
-        type = lib.types.nullOr lib.types.number;
-        default = null;
-        description = "Rate limit in Mbit/s, fractions allowed (e.g. 0.5).";
-      };
-      limit = lib.mkOption {
-        type = lib.types.nullOr lib.types.int;
-        default = null;
-        description = "Queue size in packets. Takes precedence over autoLimit.";
-      };
-      autoLimit = lib.mkOption {
-        type = lib.types.nullOr lib.types.bool;
-        default = null;
-        description = "Compute queue limit from bandwidth-delay product. Requires delayMs and rateMbit. Defaults to false if not set on link or interface level.";
-      };
-    };
-    extraArgsDescription = ''
-      Extra arguments appended verbatim to this interface's
-      `tc qdisc add dev <iface> root netem ...` invocation, e.g.
-      `[ "delay" "10ms" "2ms" "distribution" "normal" ]` or `[ "duplicate" "1%" ]`.
-      Escape hatch for tc-netem(8) parameters not otherwise modeled, which must not
-      repeat a modeled one. Interface-level only, not available on `veths.<name>.netem`.
-    '';
+          ))
+          ''
+            Packet loss model, exactly one of `random`, `state` or `gemodel`, mirroring
+            `tc qdisc ... netem loss`. All parameters are percentages between 0 and 100.
+            See tc-netem(8).
+          ''
+        // {
+          example = lib.literalExpression "{ gemodel = { p = 1; r = 10; }; }";
+        };
+      ecn = mkNullableOption lib.types.bool "Mark packets with Explicit Congestion Notification instead of dropping them (`ecn`). tc requires a loss model.";
+      rateMbit = mkNullableOption lib.types.numbers.positive "Rate limit in Mbit/s, fractions allowed (e.g. 0.5).";
+      limitPackets = mkNullableOption lib.types.ints.positive ''
+        Queue size in packets (`limit`), counting delayed packets too, regardless of their
+        size, so a GSO packet counts as one. Exclusive with extraLimitPackets.
+      '';
+      extraLimitPackets = mkNullableOption lib.types.ints.unsigned ''
+        Queue size in packets on top of the bandwidth-delay product, i.e. the buffer of the
+        emulated bottleneck. With 0 the queue just holds the packets in flight, with more
+        they queue up as in a router buffer. Requires delayMs and rateMbit. The
+        bandwidth-delay product is counted in packets of the interface's mtu, smaller
+        packets fill the queue earlier, GSO packets later. Exclusive with limitPackets.
+      '';
+      extraArgs = mkNullableOption (lib.types.listOf lib.types.str) ''
+        Extra arguments appended verbatim to the `tc qdisc ... netem` invocation, e.g.
+        `[ "delay" "10ms" "2ms" "distribution" "normal" ]` or `[ "duplicate" "1%" ]`.
+        Escape hatch for tc-netem(8) parameters not otherwise modeled, which must not
+        repeat a modeled one.
+      '';
+    } // lib.mapAttrs (_: _: mkRemovedOption) removedOptions;
   };
-in
-{
-  inherit (netemCascade) type cascadeType;
-  inherit mkLossArgs;
 
-  # Assertions for a resolved netem config (see resolveNetem), `where` names the interface.
+  # Short topology diagram labels for a resolved netem config.
+  labels = n: [
+    (lib.optionalString (n.delayMs != null) "${toString n.delayMs}ms")
+    (lib.optionalString (n.loss != null) (mkLossArgs n.loss))
+    (lib.optionalString (n.ecn == true) "ecn")
+    (lib.optionalString (n.rateMbit != null) "${formatMbit n.rateMbit}/s")
+  ];
+
+  # Assertions for a resolved netem config.
   assertions =
-    where: n:
-    lib.optionals (n != null && n.loss != null) (
+    { where, ... }:
+    n:
+    lib.mapAttrsToList (
+      name: message: removedOptionAssertion "${where}.netem.${name}" n.${name} message
+    ) removedOptions
+    ++ [
+      {
+        assertion = n.limitPackets == null || n.extraLimitPackets == null;
+        message = "nixnet: netem on ${where}: set either limitPackets or extraLimitPackets";
+      }
+      {
+        assertion = n.extraLimitPackets == null || (n.delayMs != null && n.rateMbit != null);
+        message = "nixnet: netem on ${where}: extraLimitPackets requires delayMs and rateMbit";
+      }
+    ]
+    ++ lib.optionals (n.loss != null) (
       let
         model = lossModelOf n.loss;
       in
@@ -203,36 +211,28 @@ in
 
   # tc-netem(8) parameters for a resolved netem config.
   mkArgs =
-    n: mtu: dev:
+    { mtu, ... }:
+    n:
     let
       # BDP in bytes: rateMbit * 1_000_000 / 8 * delayMs / 1000
       # BDP in packets: BDP_bytes / mtu
-      bdpPackets =
-        if n.delayMs != null && n.rateMbit != null && mtu != null then
-          builtins.floor (n.rateMbit * 1000000 / 8 * n.delayMs / 1000 / mtu)
-        else
-          null;
+      bdpPackets = builtins.floor (n.rateMbit * 1000000 / 8 * n.delayMs / 1000 / mtu);
       effectiveLimit =
-        if n.limit != null then
-          n.limit
-        else if n.autoLimit == true then
-          if bdpPackets != null then
-            bdpPackets
-          else
-            throw "netem autoLimit requires delayMs, rateMbit, and mtu to all be set on interface '${dev}'"
+        if n.limitPackets != null then
+          n.limitPackets
+        else if n.extraLimitPackets != null then
+          bdpPackets + n.extraLimitPackets
         else
           null;
-      # absent when only veth-level netem is set
-      extraArgs = if (n.extraArgs or null) != null then n.extraArgs else [ ];
     in
     lib.concatStringsSep " " (
       lib.filter (s: s != "") [
         (lib.optionalString (n.delayMs != null) "delay ${toString n.delayMs}ms")
         (lib.optionalString (n.loss != null) (mkLossArgs n.loss))
         (lib.optionalString (n.ecn == true) "ecn")
-        (lib.optionalString (n.rateMbit != null) "rate ${builtins.toJSON n.rateMbit}Mbit")
+        (lib.optionalString (n.rateMbit != null) "rate ${formatMbit n.rateMbit}")
         (lib.optionalString (effectiveLimit != null) "limit ${toString effectiveLimit}")
       ]
-      ++ extraArgs
+      ++ lib.optionals (n.extraArgs != null) n.extraArgs
     );
 }

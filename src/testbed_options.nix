@@ -19,7 +19,7 @@ let
     }).options;
 
   nixosSysctlOption = nixosOpts.boot.kernel.sysctl;
-  netemModule = import ./netem_options.nix { inherit pkgs; };
+  qdiscModule = import ./qdisc_options.nix { inherit pkgs; };
   linkModule = import ./link_options.nix { inherit pkgs; };
   ethtoolModule = import ./ethtool_options.nix { inherit pkgs; };
   inherit (import ./common.nix { inherit pkgs; })
@@ -28,7 +28,6 @@ let
     mkRemovedOption
     removedOptionAssertion
     resolveFirst
-    resolveNetem
     ;
 
   iface = lib.types.submodule {
@@ -72,10 +71,20 @@ in
           lib.types.submodule (
             { name, ... }: {
               options = {
-                netem = lib.mkOption {
-                  type = lib.types.nullOr netemModule.cascadeType;
-                  default = null;
-                  description = "netem traffic shaping parameters applied to both endpoints. Individual fields can be overridden per interface via networking.interfaces. extraArgs is interface-level only.";
+                netem = mkRemovedOption;
+                qdiscs = lib.mkOption {
+                  type = qdiscModule.type;
+                  default = { };
+                  example = lib.literalExpression ''
+                    {
+                      shaper.tbf = { rateMbit = 100; burstBytes = 1514; limitBytes = 1000000; };
+                      emulator = {
+                        parent = "shaper";
+                        netem = { delayMs = 10; loss.random.percent = 0.5; };
+                      };
+                    }
+                  '';
+                  description = "Qdiscs applied to both endpoints by name, chained via parent. Overridden per interface and name via networking.interfaces.";
                 };
                 arp = lib.mkOption {
                   type = lib.types.nullOr lib.types.bool;
@@ -287,14 +296,16 @@ in
   config =
     let
       vethList = lib.attrValues config.veths;
-      getVeth =
-        nodeName: ifaceName:
-        lib.findFirst (
-          v:
-          (v.a.node == nodeName && v.a.iface == ifaceName) || (v.b.node == nodeName && v.b.iface == ifaceName)
-        ) null vethList;
       allVethEndpoints = lib.concatMap (v: [ v.a v.b ]) vethList;
-      macKey = endpoint: "${endpoint.node}:${endpoint.iface}";
+      endpointKey = endpoint: "${endpoint.node}:${endpoint.iface}";
+      # the first veth per endpoint, as listToAttrs keeps the first of duplicate names
+      vethsByEndpoint = lib.listToAttrs (
+        lib.concatMap (
+          v:
+          map (endpoint: lib.nameValuePair (endpointKey endpoint) v) [ v.a v.b ]
+        ) vethList
+      );
+      getVeth = node: iface: vethsByEndpoint.${endpointKey { inherit node iface; }} or null;
 
       # deterministic macAddress, mkDefault below (interface > veth > global)
       mkSequentialMacAddress =
@@ -314,7 +325,7 @@ in
       deterministicEndpoints = lib.filter wantsDeterministicMac allVethEndpoints;
       deterministicMacAddresses = lib.listToAttrs (
         lib.imap0 (i: endpoint: {
-          name = macKey endpoint;
+          name = endpointKey endpoint;
           value = mkSequentialMacAddress i;
         }) deterministicEndpoints
       );
@@ -331,7 +342,7 @@ in
             mtu = lib.mkDefault (resolveFirst "mtu" [ veth config ]);
             arp = lib.mkDefault (resolveFirst "arp" [ veth config ]);
             arpPrefill = lib.mkDefault (resolveFirst "arpPrefill" [ veth config ]);
-            macAddress = lib.mkDefault (deterministicMacAddresses.${macKey endpoint} or null);
+            macAddress = lib.mkDefault (deterministicMacAddresses.${endpointKey endpoint} or null);
             link = lib.genAttrs linkModule.fieldNames (
               field: lib.mkDefault (resolveFirst field [ veth.link config.link ])
             );
@@ -356,40 +367,44 @@ in
             map (
               endpoint:
               let
-                candidate = deterministicMacAddresses.${macKey endpoint} or null;
+                candidate = deterministicMacAddresses.${endpointKey endpoint} or null;
               in
               if candidate != null && collidesElsewhere endpoint candidate then candidate else null
             ) deterministicEndpoints
           );
-          lossPercentMessage = "has been removed, use `loss.random.percent`";
-          removedOptionAssertions =
+          netemMessage = "has been replaced by `qdiscs.<name>.netem`";
+          vethAssertions = lib.concatLists (
+            lib.mapAttrsToList (vethName: veth: [
+              (removedOptionAssertion "veths.${vethName}.a.ns" veth.a.ns "has been renamed to `node`")
+              (removedOptionAssertion "veths.${vethName}.b.ns" veth.b.ns "has been renamed to `node`")
+              (removedOptionAssertion "veths.${vethName}.netem" veth.netem netemMessage)
+            ]) config.veths
+          );
+          interfaceAssertions = lib.concatLists (
             lib.concatLists (
-              lib.mapAttrsToList (vethName: veth: [
-                (removedOptionAssertion "veths.${vethName}.a.ns" veth.a.ns "has been renamed to `node`")
-                (removedOptionAssertion "veths.${vethName}.b.ns" veth.b.ns "has been renamed to `node`")
-                (removedOptionAssertion "veths.${vethName}.netem.lossPercent" (veth.netem.lossPercent or null) lossPercentMessage)
-              ]) config.veths
-            )
-            ++ lib.concatLists (
               lib.mapAttrsToList (
                 nodeName: node:
                 lib.mapAttrsToList (
                   ifaceName: iface:
-                  removedOptionAssertion "nodes.${nodeName}.networking.interfaces.${ifaceName}.netem.lossPercent" (
-                    iface.netem.lossPercent or null
-                  ) lossPercentMessage
+                  let
+                    path = "nodes.${nodeName}.networking.interfaces.${ifaceName}";
+                  in
+                  [
+                    (removedOptionAssertion "${path}.netem" iface.netem netemMessage)
+                    {
+                      assertion = iface.qdiscs == { } || getVeth nodeName ifaceName != null;
+                      message = "nixnet: `${path}.qdiscs` is set, but only veth endpoints have qdiscs";
+                    }
+                  ]
                 ) node.networking.interfaces
               ) config.nodes
-            );
-          netemAssertions = lib.concatMap (
-            veth:
-            lib.concatMap (
-              endpoint:
-              netemModule.assertions "${endpoint.node}:${endpoint.iface}" (
-                resolveNetem veth.netem config.nodes.${endpoint.node}.networking.interfaces.${endpoint.iface}.netem
-              )
-            ) [ veth.a veth.b ]
-          ) vethList;
+            )
+          );
+          qdiscAssertions = lib.concatMap (
+            endpoint:
+            qdiscModule.assertions endpoint (getVeth endpoint.node endpoint.iface)
+              config.nodes.${endpoint.node}.networking.interfaces.${endpoint.iface}
+          ) allVethEndpoints;
         in
         [
           {
@@ -397,7 +412,8 @@ in
             message = "nixnet: deterministicMacAddress collision: ${lib.concatStringsSep ", " deterministicCollisions} — set macAddress explicitly to resolve";
           }
         ]
-        ++ removedOptionAssertions
-        ++ netemAssertions;
+        ++ vethAssertions
+        ++ interfaceAssertions
+        ++ qdiscAssertions;
     };
 }

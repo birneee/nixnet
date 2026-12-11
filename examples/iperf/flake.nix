@@ -84,7 +84,7 @@
               };
             };
             veths.veth0 = {
-              netem.delayMs = 50;
+              qdiscs.emulator.netem.delayMs = 50;
               a.node = "ns-client";
               b.node = "ns-router";
             };

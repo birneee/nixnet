@@ -39,7 +39,7 @@ Reproducible network experiments with a single command, on a single machine — 
             };
           };
           veths.eth0 = {
-            netem.loss.random.percent = 1;
+            qdiscs.emulator.netem.loss.random.percent = 1;
             a.node = "client";
             b.node = "server";
           };
@@ -72,7 +72,7 @@ To run NixNet your system requires:
 - **Portable** — runs on any Linux machine with Nix installed
 - **Declarative** — nodes, bridges, links, routes, and scripts defined in Nix
 - **Reproducible** — all binaries pinned via nixpkgs
-- **netem** — delay, loss, rate limiting per link or endpoint
+- **Traffic control** — netem (delay, loss, rate) and tbf per link, overridable per endpoint, chainable e.g. tbf → netem, so netem acts on single segments of GSO packets
 - **Routing** — static routes, default routes, IP forwarding
 - **ARP control** — disable ARP or prefill tables with peer MACs
 - **MAC control** — set addresses manually or derive them deterministically at eval time
@@ -125,7 +125,7 @@ xdg-open $(nix build 'github:birneee/nixnet?dir=examples/ping#mermaid-svg' --no-
 
 The experiment testbed runs in two phases:
 
-1. **Setup** — creates a testbed namespace, within creates node namespaces, applies sysctl settings, creates veth pairs, sets MAC addresses, assigns IP addresses, brings interfaces up, configures MTU, ARP, netem, and routes. Hook: `preSetup` / `postSetup`.
+1. **Setup** — creates a testbed namespace, within creates node namespaces, applies sysctl settings, creates veth pairs, sets MAC addresses, assigns IP addresses, brings interfaces up, configures MTU, ARP, qdiscs, and routes. Hook: `preSetup` / `postSetup`.
 2. **Run** — launches all background scripts in parallel, then foreground scripts sequentially. Waits for scripts with `await = true` before exiting. Hook: `preRun` / `postRun`.
 
 Cleanup (SIGINT to all child processes, namespace deletion) runs automatically on exit regardless of which phase it occurs in.

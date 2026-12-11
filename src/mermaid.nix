@@ -1,7 +1,6 @@
 { pkgs, evalConfig }:
 let
-  inherit (import ./common.nix { inherit pkgs; }) resolveNetem;
-  netemModule = import ./netem_options.nix { inherit pkgs; };
+  qdiscModule = import ./qdisc_options.nix { inherit pkgs; };
   buildMermaid =
     pkgs: tb:
     let
@@ -18,19 +17,9 @@ let
             else
               null;
           ipv4s = map (a: "${a.address}/${toString a.prefixLength}") (nsIface.ipv4.addresses or [ ]);
-          netemCfg = resolveNetem veth.netem (nsIface.netem or null);
         in
         lib.concatStringsSep " " (
-          lib.filter (s: s != "") (
-            [ node.iface ]
-            ++ ipv4s
-            ++ lib.optionals (netemCfg != null) [
-              (lib.optionalString (netemCfg.delayMs != null) "${toString netemCfg.delayMs}ms")
-              (lib.optionalString (netemCfg.loss != null) (netemModule.mkLossArgs netemCfg.loss))
-              (lib.optionalString (netemCfg.ecn == true) "ecn")
-              (lib.optionalString (netemCfg.rateMbit != null) "${builtins.toJSON netemCfg.rateMbit}Mbit/s")
-            ]
-          )
+          lib.filter (s: s != "") ([ node.iface ] ++ ipv4s ++ qdiscModule.labels veth nsIface)
         );
 
       nsDecls = lib.mapAttrsToList (name: _: "    ${nodeId name}[${name}]") tb.nodes;

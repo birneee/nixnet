@@ -3,7 +3,18 @@
 let
   lib = pkgs.lib;
   # Pick the first non-null element from a priority-ordered list.
-  firstNonNull = builtins.foldl' (acc: x: if acc != null then acc else x) null;
+  firstNonNull = lib.findFirst (x: x != null) null;
+  mkNullableOption =
+    type: description:
+    lib.mkOption {
+      type = lib.types.nullOr type;
+      default = null;
+      inherit description;
+    };
+  # Pick the first non-null value for `field` from a priority-ordered list of attrsets (nulls skipped).
+  resolveFirst =
+    field: sources:
+    firstNonNull (map (src: if src == null then null else src.${field} or null) sources);
   # Hidden option keeping a removed one definable, so removedOptionAssertion can report it.
   mkRemovedOption = lib.mkOption {
     visible = false;
@@ -44,17 +55,15 @@ in
       inherit (attrsType) getSubOptions;
     };
 
-  # Nullable bool/unsigned-int mkOption, default null. Shared by link_options.nix and ethtool_options.nix.
-  mkNullableBoolOption = description: lib.mkOption {
-    type = lib.types.nullOr lib.types.bool;
-    default = null;
-    inherit description;
-  };
-  mkNullableIntOption = description: lib.mkOption {
-    type = lib.types.nullOr lib.types.ints.unsigned;
-    default = null;
-    inherit description;
-  };
+  inherit mkNullableOption;
+  mkNullableBoolOption = mkNullableOption lib.types.bool;
+  mkNullableIntOption = mkNullableOption lib.types.ints.unsigned;
+
+  # A rate in Mbit as tc takes it, fractions kept.
+  formatMbit = rateMbit: "${builtins.toJSON rateMbit}Mbit";
+
+  # Apply f to the tag name and value of a `lib.types.attrTag` value.
+  mapAttrTag = f: tagged: lib.head (lib.mapAttrsToList f tagged);
 
   # Shape shared by the cascading (interface > veth > top-level) option modules,
   # link_options.nix and ethtool_options.nix: `fieldNames` for testbed_options.nix
@@ -68,21 +77,24 @@ in
       cascadeType = lib.types.submodule { inherit options; };
       type = lib.types.submodule {
         options = options // {
-          extraArgs = lib.mkOption {
-            type = lib.types.nullOr (lib.types.listOf lib.types.str);
-            default = null;
-            description = extraArgsDescription;
-          };
+          extraArgs = mkNullableOption (lib.types.listOf lib.types.str) extraArgsDescription;
         };
       };
     };
 
-  # Pick the first non-null value for `field` from a priority-ordered list of attrsets (nulls skipped).
-  resolveFirst =
-    field: sources:
-    firstNonNull (map (src: if src == null then null else src.${field} or null) sources);
+  inherit resolveFirst mkRemovedOption removedOptionAssertion;
 
-  inherit mkRemovedOption removedOptionAssertion;
+  # Merge a priority-ordered list of attrsets (nulls skipped) field by field, with the
+  # fields of the first one; null if all are null.
+  resolveFields =
+    sources:
+    let
+      present = lib.remove null sources;
+    in
+    if present == [ ] then
+      null
+    else
+      builtins.mapAttrs (field: _: resolveFirst field present) (lib.head present);
 
   # Module that declares a removed top-level option and adds its assertion.
   mkRemovedOptionModule =
@@ -92,21 +104,4 @@ in
       options.${name} = mkRemovedOption;
       config.assertions = [ (removedOptionAssertion name config.${name} message) ];
     };
-
-  # Merge two netem configs field-by-field: interface fields override link fields.
-  resolveNetem =
-    linkNetem: ifaceNetem:
-    let
-      template = if ifaceNetem != null then ifaceNetem else linkNetem;
-    in
-    if template == null then
-      null
-    else
-      builtins.mapAttrs (
-        f: _:
-        firstNonNull [
-          (ifaceNetem.${f} or null)
-          (linkNetem.${f} or null)
-        ]
-      ) template;
 }

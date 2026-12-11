@@ -24,11 +24,10 @@ let
     busyboxMini
     concatNonEmpty
     mkPathLines
-    resolveNetem
     ;
   linkModule = import ./link_options.nix { inherit pkgs; };
   ethtoolModule = import ./ethtool_options.nix { inherit pkgs; };
-  netemModule = import ./netem_options.nix { inherit pkgs; };
+  qdiscModule = import ./qdisc_options.nix { inherit pkgs; };
 
   # Emit a commented bash section only when lines is non-empty.
   mkBashSection =
@@ -38,20 +37,21 @@ let
     in
     lib.optionalString (content != "") "# ${title}\n${content}";
 
-  mkIpBatch =
-    ipCmd: ns: lines:
+  mkBatch =
+    cmd: ns: lines:
     let
       indented = "\t" + lib.replaceStrings [ "\n" ] [ "\n\t" ] lines;
     in
-    "${ipCmd} -n ${ns} -b - <<-'EOF'\n${indented}\nEOF";
+    "${cmd} -n ${ns} -b - <<-'EOF'\n${indented}\nEOF";
 
-  # Group {ns, bare} pairs by ns and emit one "ip -n ns -batch -" heredoc per ns.
-  mkGroupedIpBatch =
-    cmds:
+  # Group {ns, bare} pairs by ns and emit one "<cmd> -n ns -batch -" heredoc per ns.
+  mkGroupedBatch =
+    cmd: cmds:
     lib.mapAttrsToList (
       ns: entries:
-      mkIpBatch "ip" ns (lib.concatMapStringsSep "\n" (e: e.bare) entries)
+      mkBatch cmd ns (lib.concatMapStringsSep "\n" (e: e.bare) entries)
     ) (lib.groupBy (c: c.ns) cmds);
+  mkGroupedIpBatch = mkGroupedBatch "ip";
 
   # Like mkGroupedIpBatch, but via "ip netns exec ns bash -c '...'" for binaries
   # without a batch mode. `set -e` so a failure isn't masked by a later command.
@@ -214,11 +214,6 @@ let
       "ip netns exec ${nodeName} sysctl -q -w \\\n  ${lib.concatStringsSep " \\\n  " nonEmpty}"
   ) nodes;
 
-  # Build a tc netem command string from a resolved netem config and interface.
-  mkNetemCmd =
-    ns: netemCfg: mtu: dev:
-    lib.optionalString (netemCfg != null) "tc -n ${ns} qdisc add dev ${dev} root netem ${netemModule.mkArgs netemCfg mtu dev}";
-
   # Create veth pairs
   vethCreateCommands = map (
     veth:
@@ -280,7 +275,7 @@ let
     ipCmd: addrs:
     lib.mapAttrsToList (
       node: nodeAddrs:
-      mkIpBatch ipCmd node (lib.concatMapStringsSep "\n" (
+      mkBatch ipCmd node (lib.concatMapStringsSep "\n" (
         { iface, addr, ... }: "addr add ${addr} dev ${iface}"
       ) nodeAddrs)
     ) (lib.groupBy (a: a.node) addrs);
@@ -343,17 +338,15 @@ let
     }
   ) veths;
 
-  # Configure netem for veth pairs
-  linkNetemCommands = map (
+  # Configure qdisc chains for veth pairs
+  linkQdiscCommands = lib.concatMap (
     veth:
-    let
-      ifaceA = getNodeIface veth.a;
-      ifaceB = getNodeIface veth.b;
-    in
-    concatNonEmpty [
-      (mkNetemCmd veth.a.node (resolveNetem veth.netem ifaceA.netem) ifaceA.mtu veth.a.iface)
-      (mkNetemCmd veth.b.node (resolveNetem veth.netem ifaceB.netem) ifaceB.mtu veth.b.iface)
-    ]
+    lib.concatMap (
+      endpoint:
+      map (bare: { ns = endpoint.node; inherit bare; }) (
+        qdiscModule.mkCommands endpoint veth (getNodeIface endpoint)
+      )
+    ) [ veth.a veth.b ]
   ) veths;
 
   isBridge = endpoint: builtins.elem endpoint.node config.bridges;
@@ -477,7 +470,7 @@ let
           );
       in
       lib.optionalString (lines != [ ])
-        (mkIpBatch ipCmd nodeName (lib.concatStringsSep "\n" lines))
+        (mkBatch ipCmd nodeName (lib.concatStringsSep "\n" lines))
     ) nodes;
 
   # Declarative IPv4/IPv6 Routing
@@ -515,7 +508,7 @@ let
       (mkBashSection "configure arp" (mkGroupedIpBatch linkArpCommands))
       (mkBashSection "configure link flags" (mkGroupedIpBatch (mkIfaceCommands linkModule "link")))
       (mkBashSection "configure ethtool" (mkGroupedNsExec (mkIfaceCommands ethtoolModule "ethtool")))
-      (mkBashSection "configure netem" linkNetemCommands)
+      (mkBashSection "configure qdiscs" (mkGroupedBatch "tc" linkQdiscCommands))
       (mkBashSection "prefill arp" arpPrefillCommands)
       (mkBashSection "configure ipv4 routing" ipv4RouteCommands)
       (mkBashSection "configure ipv6 routing" ipv6RouteCommands)

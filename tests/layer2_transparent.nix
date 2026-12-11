@@ -2,23 +2,20 @@
 let
   lib = pkgs.lib;
 
-  inherit (import ./lib.nix { inherit pkgs; }) mkScript;
+  inherit (import ./lib.nix { inherit pkgs; }) ipv4Iface mkScript;
 
   # client <-veth1-> relay <-veth2-> server, relay relaying frames itself
   # (like a userspace L2 relay) rather than being a kernel bridge.
   mkConfig =
     layer2Transparent:
     let
-      endpoint = ip: {
-        arp = false;
-        arpPrefill = true;
-        ipv4.addresses = [
-          {
-            address = ip;
-            prefixLength = 24;
-          }
-        ];
-      };
+      endpoint =
+        address:
+        ipv4Iface address
+        // {
+          arp = false;
+          arpPrefill = true;
+        };
     in
     {
       deterministicMacAddress = true;
@@ -27,18 +24,8 @@ let
         relay = {
           inherit layer2Transparent;
           networking.interfaces = {
-            simveth1.ipv4.addresses = [
-              {
-                address = "192.168.33.2";
-                prefixLength = 24;
-              }
-            ];
-            simveth2.ipv4.addresses = [
-              {
-                address = "192.168.33.3";
-                prefixLength = 24;
-              }
-            ];
+            simveth1 = ipv4Iface "192.168.33.2";
+            simveth2 = ipv4Iface "192.168.33.3";
           };
         };
         server.networking.interfaces.veth2 = endpoint "192.168.66.2";
